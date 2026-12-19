@@ -1,46 +1,70 @@
-name: Build Vyra Vinyl Lab 2.0 APK
+name: Build APK
 
 on:
-  workflow_dispatch:
   push:
-    paths:
-      - 'VyraVinylLab.zip'
-      - '.github/workflows/build.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Set up Java 17
-        uses: actions/setup-java@v4
+      - name: Unzip project
+        run: |
+          ZIP=$(ls *.zip | head -n1)
+          echo "Using $ZIP"
+          rm -rf proj && mkdir proj
+          unzip -qo "$ZIP" -d proj
+          SETTINGS=$(find proj -maxdepth 3 -name settings.gradle.kts | head -n1)
+          echo "PROJ=$(dirname "$SETTINGS")" >> $GITHUB_ENV
+
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: 17
 
-      - name: Extract project ZIP
+      # One fixed signing key kept in the repo, so every new build installs over the old one
+      - name: Prepare fixed signing key
         run: |
-          test -f VyraVinylLab.zip
-          mkdir -p project
-          unzip -o VyraVinylLab.zip -d project
-          test -f project/settings.gradle
-          echo "Extracted project files:"
-          find project -maxdepth 3 -type f | sort | head -80
+          if [ ! -f debug.keystore ]; then
+            keytool -genkeypair -v -keystore debug.keystore -storepass android \
+              -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
+              -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+            echo "NEW_KEY=1" >> $GITHUB_ENV
+          fi
+          cp debug.keystore "$PROJ/debug.keystore"
 
-      - name: Set up Gradle 8.9
-        uses: gradle/actions/setup-gradle@v4
+      - name: Commit key (first run only)
+        if: env.NEW_KEY == '1'
+        run: |
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add debug.keystore
+          git commit -m "Add fixed signing key"
+          git push
+
+      # Use the fixed key + an increasing versionCode
+      - name: Configure signing and version
+        run: |
+          APPGRADLE="$PROJ/app/build.gradle.kts"
+          sed -i -E 's/versionCode\s*=\s*[0-9]+/versionCode = (System.getenv("VC")?.toIntOrNull() ?: 1)/' "$APPGRADLE"
+          if ! grep -q signingConfigs "$APPGRADLE"; then
+            sed -i '0,/android {/s//android {\n    signingConfigs { getByName("debug") { storeFile = file("..\/debug.keystore"); storePassword = "android"; keyAlias = "androiddebugkey"; keyPassword = "android" } }/' "$APPGRADLE"
+          fi
+          cat "$APPGRADLE"
+
+      - uses: gradle/actions/setup-gradle@v3
         with:
-          gradle-version: '8.9'
+          gradle-version: 8.7
 
       - name: Build debug APK
-        working-directory: project
-        run: gradle --no-daemon --stacktrace assembleDebug
+        run: cd "$PROJ" && VC=${{ github.run_number }} gradle assembleDebug --no-daemon
 
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
-          name: Vyra-Vinyl-Lab-2.0-debug
-          path: project/app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
+          name: app-apk
+          path: ${{ env.PROJ }}/app/build/outputs/apk/debug/*.apk
